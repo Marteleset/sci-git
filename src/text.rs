@@ -22,6 +22,27 @@ pub fn node(out: &mut dyn Write, node: &Node) -> Result<()> {
 
 pub fn node_fields(node: &Node) -> Vec<String> {
     let mut fields = Vec::new();
+    if let Some(origin) = node.origin {
+        fields.push(format!("Origin: {origin}"));
+    }
+    if let Some(disposition) = &node.disposition {
+        fields.push(format!(
+            "Disposition: {} for {}",
+            disposition.kind, disposition.target
+        ));
+        if let Some(id) = &disposition.previous {
+            fields.push(format!("Replaces: {id}"));
+        }
+        if let Some(id) = &disposition.trigger {
+            fields.push(format!("Trigger: {id}"));
+        }
+        if let Some(residual) = &disposition.residual {
+            fields.push(format!("Residual uncertainty: {residual}"));
+        }
+        if let Some(condition) = &disposition.reopen_when {
+            fields.push(format!("Reopen when: {condition}"));
+        }
+    }
     if let Some(scope) = &node.scope {
         fields.push(format!("Scope: {scope}"));
     }
@@ -57,6 +78,12 @@ pub fn trace(out: &mut dyn Write, trace: &Trace<'_>) -> Result<()> {
     writeln!(out, "{:?} · {}", trace.mode, trace.snapshot)?;
     if trace.nodes.is_empty() {
         writeln!(out, "No matching nodes.")?;
+    }
+    if !trace.dispositions.is_empty() {
+        writeln!(out, "\nCurrent dispositions")?;
+        for judgment in &trace.dispositions {
+            node(out, judgment)?;
+        }
     }
     for entry in &trace.nodes {
         writeln!(out)?;

@@ -27,6 +27,23 @@ sci-git tui
 - `note '振荡可能与锁相环带宽有关'` 随手记录待检验论点，加 `--judgment` 记录暂定判断。`challenge <质疑方> <被质疑方> --reason '核对限流动作'` 记录矛盾。`cite <论点ID> results/grid.out --loc '0.5–1 s'` 挂上待核验依据。三条命令默认打印 ID，使用 `--json` 可得到完整记录。
 - TUI 按 `n` 写一条待检验论点，`Enter` 保存，`Esc` 取消。按 `l` 查看关系，`Enter` 跳到对端，`Backspace` 返回，`?` 查看全部快键。
 
+## 认识准入与交接
+
+格式 2 的陈述、适用工况、理由各以 256 个 Unicode 字符为上限，要求单行正文。完整波形、表格和批量试验结果通过 `cite` 引用。`check --json` 中的 `blocking` 标明需要修正的记录，其他条目供研究者复核。格式 1 可继续读取。`sci-git migrate` 更新格式标记，保留原始记录，之后用 `sci-git check` 定位要修订的条目。
+
+- `note` 和普通 `add claim` 默认记录 `conjecture`，可以暂时没有依据。用 `cite` 附上波形文件和定位，再用 `edit <ID> --origin observation` 记录观察。接受观察需要可定位的仓库内依据。外部文献引用默认待核验。
+- 将推断暂存为猜想，用 `link <关系ID> <推断ID> depends_on <前提ID> --reason '推导理由'` 补充前提，再用 `edit <推断ID> --origin inference` 确认其来源属性。
+- 用 `disposition closed <论点ID> <判断ID> '本工况已有充分依据' --scope '跌落 20%' --reason '波形和重复试验一致' --source waveform.out --loc '0.5–1 s' --reopen-when '同工况出现相反波形'` 记录局部闭合。`disposition deferred` 记录可继承的搁置理由。用 `disposition reopened ... --previous <原判断ID> --trigger <有依据的反例ID> --reason '复测出现相反结果'` 显式重开，也可直接附上来源和定位。`trace` 和 `context` 会显示当前判断和适用工况。
+- `check --base <基线ref>` 会提示同一来源出现新增引用、论点及相关判断保持稳定的情况。复核时问清预期结果或相反结果分别能改变什么。
+
+### 正式约束的审批
+
+打开 `sci-git tui`。按 `c` 新建硬约束，用 `Tab` 切换陈述、适用工况和理由，按 `Enter` 保存提议。选中后按 `a`，核对陈述和工况，填理由并回车确认。按 `e` 修改时，修改后的版本作为提议重新保存。格式 1 的工作区可在 TUI 按 `m` 升级。
+
+工作区里的 TUI、`show`、`find`、`trace` 和 `context` 会直接使用本机确认。确认记录留在该工作区的 Git 管理目录，与当时确认的内容对应。其他记录的新提交可以照常读取这条约束，约束本身改动后需要重新确认。命令行的 `add --class constraint` 仍可供 Agent 提出建议。
+
+如果项目需要独立发布审核，由审核者在其控制的 checkout 中确认候选内容并用 Git SSH 签名，再运行 `sci-git check --base <可信基线ref> --at <候选ref> --allowed-signers <独立公钥名单>`。历史快照的 `show`、`trace` 和 `context` 同样可用 `--at` 和 `--allowed-signers` 验证签名。本机确认的信任范围是当前工作区。签名、公钥名单、可信基线和发布权限由独立审核方控制。
+
 ## 本地文献检索
 
 RSworks 的 OpenAlex 和 CNKI 适配器现在由 `sci-git search` 直接调用。先从源码仓库给本机 Python 3.11+ 安装适配器。

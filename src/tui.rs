@@ -7,7 +7,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
 };
-use sci_git::{Graph, Link, LinkKind, Node, NodeKind, Repository, Status};
+use sci_git::{Graph, JudgmentClass, Link, LinkKind, Node, NodeKind, Repository, Status};
 use std::io::{self, IsTerminal};
 
 const BACKGROUND: Color = Color::Rgb(17, 23, 31);
@@ -68,8 +68,88 @@ enum Mode {
     Browse,
     Search,
     Note(String),
+    Constraint(ConstraintForm),
     Relations,
     Help,
+}
+
+enum ConstraintAction {
+    New,
+    Revise(Box<Node>),
+    Confirm(Box<Node>),
+}
+
+struct ConstraintForm {
+    action: ConstraintAction,
+    fields: [String; 3],
+    active: usize,
+}
+
+impl ConstraintForm {
+    fn new(action: ConstraintAction) -> Self {
+        let (statement, scope) = match &action {
+            ConstraintAction::New => (String::new(), String::new()),
+            ConstraintAction::Revise(node) | ConstraintAction::Confirm(node) => (
+                node.statement.clone(),
+                node.scope.clone().unwrap_or_default(),
+            ),
+        };
+        let active = if matches!(action, ConstraintAction::Confirm(_)) {
+            2
+        } else {
+            0
+        };
+        Self {
+            action,
+            fields: [statement, scope, String::new()],
+            active,
+        }
+    }
+
+    fn handle_input(&mut self, key: KeyEvent) {
+        let confirming = matches!(self.action, ConstraintAction::Confirm(_));
+        match key.code {
+            KeyCode::Tab if !confirming => self.active = (self.active + 1) % self.fields.len(),
+            KeyCode::BackTab if !confirming => {
+                self.active = (self.active + self.fields.len() - 1) % self.fields.len()
+            }
+            KeyCode::Backspace => {
+                self.fields[self.active].pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.fields[self.active].clear()
+            }
+            KeyCode::Char(ch) if text_key(key) => self.fields[self.active].push(ch),
+            _ => {}
+        }
+    }
+
+    fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
+        let title = match self.action {
+            ConstraintAction::New => " New constraint ",
+            ConstraintAction::Revise(_) => " Revise constraint ",
+            ConstraintAction::Confirm(_) => " Confirm constraint in this worktree ",
+        };
+        let mut lines = Vec::new();
+        for (index, label) in ["Statement", "Scope", "Reason"].into_iter().enumerate() {
+            let selected = index == self.active;
+            lines.push(Line::styled(label, if selected { ACCENT } else { MUTED }));
+            let cursor = if selected { "▏" } else { "" };
+            let value = &self.fields[index];
+            let value = if value.is_empty() && !selected {
+                "—"
+            } else {
+                value
+            };
+            lines.push(Line::raw(format!("{value}{cursor}")));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(panel(title, BORDER))
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+    }
 }
 
 struct View<'a> {
@@ -86,6 +166,7 @@ struct View<'a> {
     notice: String,
     detail_scroll: u16,
     detail_page: u16,
+    needs_migration: bool,
 }
 
 impl<'a> View<'a> {
@@ -104,6 +185,7 @@ impl<'a> View<'a> {
             notice: String::new(),
             detail_scroll: 0,
             detail_page: 1,
+            needs_migration: repository.is_some_and(|repo| repo.format_version().ok() == Some(1)),
         };
         view.refresh();
         view
@@ -135,6 +217,18 @@ impl<'a> View<'a> {
             return true;
         }
         self.notice.clear();
+        if let Mode::Constraint(form) = &mut self.mode {
+            match key.code {
+                KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                    if let Err(error) = self.save_constraint() {
+                        self.notice = format!("{error:#}");
+                    }
+                }
+                KeyCode::Esc => self.mode = Mode::Browse,
+                _ => form.handle_input(key),
+            }
+            return false;
+        }
         if let Mode::Note(statement) = &mut self.mode {
             match key.code {
                 KeyCode::Enter => {
@@ -195,6 +289,18 @@ impl<'a> View<'a> {
                 self.mode = Mode::Note(String::new())
             }
             KeyCode::Char('n') => self.notice = "Historical snapshot is read-only".into(),
+            KeyCode::Char('c' | 'e' | 'a') => self.open_constraint(key.code),
+            KeyCode::Char('m') if self.needs_migration => {
+                if let Some(repo) = self.repository {
+                    match repo.migrate() {
+                        Ok(()) => {
+                            self.needs_migration = false;
+                            self.notice = "Upgraded to format 2".into();
+                        }
+                        Err(error) => self.notice = format!("{error:#}"),
+                    }
+                }
+            }
             KeyCode::Char('l') if self.current().is_some() => {
                 self.relation_selection = ListState::default();
                 self.relation_selection
@@ -249,13 +355,105 @@ impl<'a> View<'a> {
         ensure!(!statement.trim().is_empty(), "Enter a note before saving");
         let repository = self.repository.expect("working tree note editor");
         let node = crate::quick::note(repository, NodeKind::Claim, statement.trim().to_owned())?;
-        self.mode = Mode::Browse;
-        self.graph = repository.load()?;
-        self.query.clear();
-        self.filter = Filter::Proposed;
-        self.refresh();
-        self.select_id(&node.id);
+        self.refresh_after_save(&node.id, Filter::Proposed)?;
         self.notice = format!("Saved {}", node.id);
+        Ok(())
+    }
+
+    fn open_constraint(&mut self, key: KeyCode) {
+        if self.repository.is_none() {
+            self.notice = "Historical snapshot is read-only".into();
+            return;
+        }
+        if self.needs_migration {
+            self.notice = "Press m to upgrade to format 2".into();
+            return;
+        }
+        if key == KeyCode::Char('c') {
+            self.mode = Mode::Constraint(ConstraintForm::new(ConstraintAction::New));
+            return;
+        }
+        let Some(node) = self
+            .current()
+            .filter(|node| node.judgment_class == Some(JudgmentClass::Constraint))
+        else {
+            self.notice = "Select a hard constraint".into();
+            return;
+        };
+        let action = if key == KeyCode::Char('e') {
+            ConstraintAction::Revise(Box::new(node.clone()))
+        } else if node.status == Status::Proposed {
+            ConstraintAction::Confirm(Box::new(node.clone()))
+        } else {
+            self.notice = "Select a proposed hard constraint to confirm".into();
+            return;
+        };
+        self.mode = Mode::Constraint(ConstraintForm::new(action));
+    }
+
+    fn save_constraint(&mut self) -> Result<()> {
+        let Mode::Constraint(form) = &self.mode else {
+            return Ok(());
+        };
+        let repo = self
+            .repository
+            .ok_or_else(|| anyhow::anyhow!("historical snapshot is read-only"))?;
+        let statement = form.fields[0].trim().to_owned();
+        let scope = form.fields[1].trim();
+        let scope = (!scope.is_empty()).then(|| scope.to_owned());
+        let reason = form.fields[2].trim().to_owned();
+        let node = match &form.action {
+            ConstraintAction::New => {
+                let node = Node {
+                    id: crate::quick::new_id("constraint")?,
+                    kind: NodeKind::Judgment,
+                    statement,
+                    status: Status::Proposed,
+                    origin: None,
+                    disposition: None,
+                    scope,
+                    judgment_class: Some(JudgmentClass::Constraint),
+                    author: None,
+                    decision_reason: None,
+                    revision_reason: (!reason.is_empty()).then_some(reason),
+                    sources: Vec::new(),
+                };
+                repo.add_node(&node)?;
+                node
+            }
+            ConstraintAction::Revise(expected) => {
+                repo.revise_local_constraint(expected, statement, scope, reason)?
+            }
+            ConstraintAction::Confirm(expected) => {
+                repo.confirm_local_constraint(expected, reason)?
+            }
+        };
+        let confirmed = node.status == Status::Accepted;
+        self.refresh_after_save(
+            &node.id,
+            if confirmed {
+                Filter::All
+            } else {
+                Filter::Proposed
+            },
+        )?;
+        self.notice = if confirmed {
+            format!("Confirmed {} in this worktree", node.id)
+        } else {
+            format!("Saved {} as a proposal", node.id)
+        };
+        Ok(())
+    }
+
+    fn refresh_after_save(&mut self, id: &str, filter: Filter) -> Result<()> {
+        let repository = self.repository.expect("working tree editor");
+        self.graph = repository.load()?;
+        repository.apply_local_confirmations(&mut self.graph)?;
+        self.mode = Mode::Browse;
+        self.query.clear();
+        self.filter = filter;
+        self.refresh();
+        self.select_id(id);
         Ok(())
     }
 
@@ -372,9 +570,10 @@ impl<'a> View<'a> {
             );
         frame.render_stateful_widget(list_widget, list, &mut self.selection);
         match self.mode {
-            Mode::Help => frame.render_widget(Paragraph::new("↑↓ / j k  Select\nPgUp/PgDn  Read details\n/  Search\nTab  Change filter\nn  Capture a proposed claim\nl  List relations, Enter follows\nBackspace  Return after following a relation\nEsc / ?  Close help\nq  Quit")
+            Mode::Help => frame.render_widget(Paragraph::new("↑↓ / j k  Select\nPgUp/PgDn  Read details\n/  Search\nTab  Change filter\nn  Capture a proposed claim\nc  New hard constraint\ne  Revise selected constraint\na  Confirm selected constraint\nm  Upgrade a format-1 worktree\nl  List relations, Enter follows\nBackspace  Return after following a relation\nEsc / ?  Close help\nq  Quit")
                 .block(panel(" Keys ", BORDER)).wrap(Wrap { trim: false }), detail),
             Mode::Relations => self.draw_relations(frame, detail),
+            Mode::Constraint(ref form) => form.draw(frame, detail),
             _ => self.draw_detail(frame, detail),
         }
 
@@ -389,19 +588,33 @@ impl<'a> View<'a> {
                 }
             ),
             Mode::Relations => " ↑↓ Select  Enter Follow  Esc Back".into(),
+            Mode::Constraint(form) => {
+                let keys = if matches!(form.action, ConstraintAction::Confirm(_)) {
+                    " Enter confirm  Esc cancel"
+                } else {
+                    " Tab field  Ctrl+U clear  Enter save proposal  Esc cancel"
+                };
+                format!("{keys}\n {}", self.notice)
+            }
             _ if !self.notice.is_empty() => format!(" {}", self.notice),
+            _ if self.needs_migration => " m Upgrade to format 2  ? Keys  q Quit".into(),
             _ if !self.query.is_empty() => format!(
                 " / {} · Esc clear   n Note  l Relations  ? Keys",
                 self.query
             ),
-            _ => " ↑↓ Select  / Search  Tab Filter  n Note  l Relations  ? Keys  q Quit".into(),
+            _ => " ↑↓ Select  / Search  n Note  c Constraint  e Revise  a Confirm  ? Keys".into(),
         };
         frame.render_widget(
-            Paragraph::new(prompt).style(if matches!(self.mode, Mode::Search | Mode::Note(_)) {
-                ACCENT
-            } else {
-                MUTED
-            }),
+            Paragraph::new(prompt).style(
+                if matches!(
+                    self.mode,
+                    Mode::Search | Mode::Note(_) | Mode::Constraint(_)
+                ) {
+                    ACCENT
+                } else {
+                    MUTED
+                },
+            ),
             footer,
         );
     }
@@ -478,6 +691,12 @@ impl<'a> View<'a> {
         append_lines(&mut lines, &node.statement, INK);
         for field in crate::text::node_fields(node) {
             append_lines(&mut lines, &field, MUTED);
+        }
+        if self.repository.is_some()
+            && node.judgment_class == Some(JudgmentClass::Constraint)
+            && node.status == Status::Accepted
+        {
+            lines.push(Line::styled("Confirmed in this worktree", ACCENT));
         }
 
         if !node.sources.is_empty() {
@@ -573,6 +792,74 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
     use sci_git::Repository;
     use std::{fs, process::Command};
+
+    #[test]
+    fn keyboard_creates_confirms_and_revises_a_hard_constraint() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        ensure!(
+            Command::new("git")
+                .current_dir(folder.path())
+                .args(["init", "-q"])
+                .status()?
+                .success(),
+            "init fixture"
+        );
+        let repository = Repository::discover(folder.path())?;
+        repository.init()?;
+        fs::write(
+            folder.path().join(".sci-git/format.json"),
+            r#"{"version":1}"#,
+        )?;
+        let mut view = View::new(repository.load()?, "working tree", Some(&repository));
+        let press =
+            |view: &mut View<'_>, code| view.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        let enter_text = |view: &mut View<'_>, text: &str| {
+            for ch in text.chars() {
+                press(view, KeyCode::Char(ch));
+            }
+        };
+        assert!(view.needs_migration);
+        press(&mut view, KeyCode::Char('m'));
+        assert_eq!(repository.format_version()?, 2);
+        press(&mut view, KeyCode::Char('c'));
+        enter_text(&mut view, "控制周期为 50 μs");
+        press(&mut view, KeyCode::Tab);
+        enter_text(&mut view, "投运控制器");
+        press(&mut view, KeyCode::Enter);
+        assert_eq!(view.current().unwrap().scope.as_deref(), Some("投运控制器"));
+        assert_eq!(view.current().unwrap().status, Status::Proposed);
+        press(&mut view, KeyCode::Char('a'));
+        let mut terminal = Terminal::new(TestBackend::new(96, 24))?;
+        terminal.draw(|frame| view.draw(frame))?;
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("Confirm constraint in this worktree"));
+        press(&mut view, KeyCode::Esc);
+        assert_eq!(view.current().unwrap().status, Status::Proposed);
+        press(&mut view, KeyCode::Char('a'));
+        press(&mut view, KeyCode::Enter);
+        assert!(view.notice.contains("reason"));
+        enter_text(&mut view, "按本轮控制周期整定");
+        press(&mut view, KeyCode::Enter);
+        assert_eq!(view.current().unwrap().status, Status::Accepted);
+        press(&mut view, KeyCode::Char('e'));
+        view.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        enter_text(&mut view, "控制周期为 100 μs");
+        press(&mut view, KeyCode::Tab);
+        press(&mut view, KeyCode::Tab);
+        enter_text(&mut view, "处理器时序变化");
+        press(&mut view, KeyCode::Enter);
+        let revised = view.current().unwrap();
+        assert_eq!(revised.statement, "控制周期为 100 μs");
+        assert_eq!(revised.status, Status::Proposed);
+        assert_eq!(revised.decision_reason.as_deref(), Some("处理器时序变化"));
+        Ok(())
+    }
 
     #[test]
     fn keyboard_filters_and_search_change_the_rendered_records() -> Result<()> {

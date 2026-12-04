@@ -28,6 +28,23 @@ keywords!(LinkKind {
     Supports => "supports", Challenges => "challenges", DependsOn => "depends_on",
     Informs => "informs", Supersedes => "supersedes",
 });
+keywords!(Origin { Observation => "observation", Inference => "inference", Conjecture => "conjecture" });
+keywords!(DispositionKind { Closed => "closed", Deferred => "deferred", Reopened => "reopened" });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Disposition {
+    pub kind: DispositionKind,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen_when: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +53,10 @@ pub struct Node {
     pub kind: NodeKind,
     pub statement: String,
     pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<Disposition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,7 +79,29 @@ impl Node {
             self.kind == NodeKind::Judgment || self.judgment_class.is_none(),
             "only judgments can have a judgment class"
         );
+        ensure!(
+            self.kind == NodeKind::Claim || self.origin.is_none(),
+            "only claims have an origin"
+        );
+        if let Some(disposition) = &self.disposition {
+            ensure!(
+                self.kind == NodeKind::Judgment,
+                "only judgments record a disposition"
+            );
+            validate_id(&disposition.target)?;
+            for id in disposition
+                .previous
+                .iter()
+                .chain(disposition.trigger.iter())
+            {
+                validate_id(id)?;
+            }
+        }
         self.sources.iter().try_for_each(SourceRef::validate)
+    }
+
+    pub(crate) fn binding(&self) -> bool {
+        self.judgment_class == Some(JudgmentClass::Constraint) && self.status == Status::Accepted
     }
 }
 
@@ -108,6 +151,19 @@ pub enum SourceRef {
 }
 
 impl SourceRef {
+    pub(crate) fn locator(&self) -> Option<&str> {
+        match self {
+            Self::Repository { locator, .. } | Self::External { locator, .. } => locator.as_deref(),
+        }
+    }
+
+    pub(crate) fn location(&self) -> &str {
+        match self {
+            Self::Repository { path, .. } => path,
+            Self::External { uri, .. } => uri,
+        }
+    }
+
     pub fn with_locator(mut self, value: Option<String>) -> Self {
         match &mut self {
             Self::Repository { locator, .. } | Self::External { locator, .. } => *locator = value,
@@ -216,6 +272,17 @@ pub(crate) fn validate_id(id: &str) -> Result<()> {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')),
         "invalid ID {id:?} (use lowercase ASCII letters, digits, hyphens and underscores, starting with a letter or digit)"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_commit_id(id: &str) -> Result<()> {
+    ensure!(
+        matches!(id.len(), 40 | 64)
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "expected a full lowercase Git object ID, got {id:?}"
     );
     Ok(())
 }

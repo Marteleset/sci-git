@@ -1,5 +1,5 @@
-use crate::Graph;
-use crate::model::{JudgmentClass, Link, Node, SourceRef, Status};
+use crate::model::{JudgmentClass, Link, Node, Origin, SourceRef, Status};
+use crate::{DispositionKind, Graph, admission};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -12,7 +12,7 @@ use tempfile::NamedTempFile;
 
 const STORE: &str = ".sci-git";
 const FORMAT: &str = "format.json";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +29,7 @@ pub struct ReviewNote {
     pub record: String,
     pub source: Option<String>,
     pub message: String,
+    pub blocking: bool,
 }
 
 impl Repository {
@@ -47,7 +48,7 @@ impl Repository {
         let marker = store.join(FORMAT);
         if regular_file(&marker)? {
             self.load()?;
-            return Ok(());
+            return self.require_current_format();
         }
         create_directory(&store.join("nodes"))?;
         create_directory(&store.join("links"))?;
@@ -58,18 +59,50 @@ impl Repository {
         let store = self.root.join(STORE);
         check_directory(&store).context("open .sci-git (run sci-git init to create it)")?;
         validate_format(read_json(&store.join(FORMAT))?)?;
+        for entry in fs::read_dir(&store)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            ensure!(
+                matches!(name.to_str(), Some(FORMAT | "nodes" | "links")),
+                "unexpected entry {}",
+                entry.path().display()
+            );
+        }
         Graph::from_records(
             load_directory(&store.join("nodes"), |node: &Node| &node.id)?,
             load_directory(&store.join("links"), |link: &Link| &link.id)?,
         )
     }
 
-    pub fn add_node(&self, node: &Node) -> Result<()> {
-        node.validate()?;
-        if node.status != Status::Proposed {
-            require_reason(node.decision_reason.as_deref())?;
+    pub fn migrate(&self) -> Result<()> {
+        self.load()?;
+        let marker = self.root.join(STORE).join(FORMAT);
+        let format: Format = read_json(&marker)?;
+        if format.version != VERSION {
+            write_json(&marker, &Format { version: VERSION }, true)?;
         }
-        self.load()?.ensure_unused(&node.id)?;
+        Ok(())
+    }
+
+    pub fn format_version(&self) -> Result<u32> {
+        let format: Format = read_json(&self.root.join(STORE).join(FORMAT))?;
+        Ok(format.version)
+    }
+
+    fn require_current_format(&self) -> Result<()> {
+        ensure!(
+            self.format_version()? == VERSION,
+            "run sci-git migrate before writing format-1 records"
+        );
+        Ok(())
+    }
+
+    pub fn add_node(&self, node: &Node) -> Result<()> {
+        let graph = self.load()?;
+        self.require_current_format()?;
+        graph.ensure_unused(&node.id)?;
+        self.admit_node(node, &graph, None)?;
+        admission::transition(None, Some(node), false)?;
         write_json(&self.record_path("nodes", &node.id), node, false)
     }
 
@@ -79,10 +112,31 @@ impl Repository {
         reason: Option<String>,
         edit: impl FnOnce(&mut Node),
     ) -> Result<Node> {
+        self.revise_node(id, reason, None, edit)
+    }
+
+    fn revise_node(
+        &self,
+        id: &str,
+        reason: Option<String>,
+        expected_constraint: Option<&Node>,
+        edit: impl FnOnce(&mut Node),
+    ) -> Result<Node> {
         let graph = self.load()?;
+        self.require_current_format()?;
         let previous = graph
             .node(id)
             .with_context(|| format!("unknown node {id:?}"))?;
+        if let Some(expected) = expected_constraint {
+            ensure!(
+                previous.judgment_class == Some(JudgmentClass::Constraint),
+                "select a hard constraint"
+            );
+            ensure!(
+                self.constraint_view(previous)? == *expected,
+                "constraint changed; open it again before saving"
+            );
+        }
         let mut node = previous.clone();
         edit(&mut node);
         node.validate()?;
@@ -96,7 +150,11 @@ impl Repository {
             && (node.statement != previous.statement
                 || node.scope != previous.scope
                 || node.judgment_class != previous.judgment_class);
-        if status_changed || constraint_changed {
+        let study_changed = (node.statement != previous.statement
+            || node.scope != previous.scope
+            || node.origin != previous.origin)
+            && (node.status == Status::Accepted || previous.status == Status::Accepted);
+        if status_changed || constraint_changed || study_changed {
             require_reason(reason.as_deref())?;
         }
         node.decision_reason = if status_changed {
@@ -112,12 +170,98 @@ impl Repository {
         } else {
             reason.or_else(|| previous.revision_reason.clone())
         };
+        self.admit_node(&node, &graph, None)?;
+        admission::transition(Some(previous), Some(&node), expected_constraint.is_some())?;
         write_json(&self.record_path("nodes", &node.id), &node, true)?;
         Ok(node)
     }
 
+    pub fn revise_local_constraint(
+        &self,
+        expected: &Node,
+        statement: String,
+        scope: Option<String>,
+        reason: String,
+    ) -> Result<Node> {
+        require_reason(Some(&reason))?;
+        ensure!(
+            expected.statement != statement || expected.scope != scope,
+            "constraint is unchanged"
+        );
+        self.revise_node(&expected.id, Some(reason), Some(expected), |node| {
+            node.statement = statement;
+            node.scope = scope;
+            node.status = Status::Proposed;
+        })
+    }
+
+    pub fn confirm_local_constraint(&self, expected: &Node, reason: String) -> Result<Node> {
+        require_reason(Some(&reason))?;
+        self.require_current_format()?;
+        let graph = self.load()?;
+        let previous = graph.node(&expected.id).context("constraint is missing")?;
+        ensure!(
+            previous.judgment_class == Some(JudgmentClass::Constraint)
+                && expected.status == Status::Proposed,
+            "select a proposed hard constraint"
+        );
+        ensure!(
+            self.constraint_view(previous)? == *expected,
+            "constraint changed; open it again before confirming"
+        );
+        let mut node = previous.clone();
+        node.status = Status::Accepted;
+        node.decision_reason = Some(reason);
+        self.admit_node(&node, &graph, None)?;
+        admission::transition(Some(previous), Some(&node), true)?;
+        let file = self.confirmation_path(&node.id)?;
+        create_directory(
+            file.parent()
+                .and_then(Path::parent)
+                .context("missing local sci-git directory")?,
+        )?;
+        // Write the confirmation first. It applies only to the exact accepted record.
+        write_json(&file, &node, true)?;
+        write_json(&self.record_path("nodes", &node.id), &node, true)?;
+        Ok(node)
+    }
+
+    pub fn apply_local_confirmations(&self, graph: &mut Graph) -> Result<()> {
+        let mut confirmed = std::collections::BTreeSet::new();
+        for node in graph.nodes().filter(|node| node.binding()) {
+            if self.confirmed_locally(node)? {
+                confirmed.insert(node.id.clone());
+            }
+        }
+        graph.keep_confirmed_constraints(|node| confirmed.contains(&node.id));
+        Ok(())
+    }
+
+    fn constraint_view(&self, node: &Node) -> Result<Node> {
+        let mut view = node.clone();
+        if node.binding() && !self.confirmed_locally(node)? {
+            view.status = Status::Proposed;
+        }
+        Ok(view)
+    }
+
+    fn confirmation_path(&self, id: &str) -> Result<PathBuf> {
+        crate::model::validate_id(id)?;
+        Ok(self
+            .local_dir()?
+            .join("constraint-confirmations")
+            .join(format!("{id}.json")))
+    }
+
+    fn confirmed_locally(&self, node: &Node) -> Result<bool> {
+        let file = self.confirmation_path(&node.id)?;
+        Ok(regular_file(&file)? && read_json::<Node>(&file)? == *node)
+    }
+
     pub fn add_link(&self, link: &Link) -> Result<()> {
         self.load()?.validate_new_link(link)?;
+        self.require_current_format()?;
+        self.admit_link(link, None)?;
         write_json(&self.record_path("links", &link.id), link, false)
     }
 
@@ -129,11 +273,86 @@ impl Repository {
         })
     }
 
+    pub(crate) fn check_citation_target(&self, id: &str, locator: Option<&str>) -> Result<()> {
+        let graph = self.load()?;
+        self.require_current_format()?;
+        let node = graph
+            .node(id)
+            .with_context(|| format!("unknown node {id:?}"))?;
+        admission::mutable(node, false)?;
+        admission::locator(locator)
+    }
+
+    fn admit_node(&self, node: &Node, graph: &Graph, snapshot: Option<&str>) -> Result<()> {
+        node.validate()?;
+        admission::node(node, graph)?;
+        let needs_location = node.origin == Some(Origin::Observation)
+            || node.disposition.as_ref().is_some_and(|d| {
+                d.kind == DispositionKind::Closed || d.kind == DispositionKind::Reopened
+            });
+        self.admit_sources(&node.sources, needs_location, snapshot)?;
+        if let Some(trigger) = node
+            .disposition
+            .as_ref()
+            .and_then(|d| d.trigger.as_deref())
+            .and_then(|id| graph.node(id))
+        {
+            self.admit_sources(&trigger.sources, true, snapshot)
+                .with_context(|| format!("check trigger {}", trigger.id))?;
+        }
+        Ok(())
+    }
+
+    fn admit_link(&self, link: &Link, snapshot: Option<&str>) -> Result<()> {
+        admission::link(link)?;
+        self.admit_sources(&link.sources, false, snapshot)
+    }
+
+    fn admit_sources(
+        &self,
+        sources: &[SourceRef],
+        needs_location: bool,
+        snapshot: Option<&str>,
+    ) -> Result<()> {
+        for source in sources {
+            let SourceRef::Repository {
+                path,
+                commit,
+                blob,
+                verified,
+                ..
+            } = source
+            else {
+                continue;
+            };
+            if !(needs_location && admission::located(source)
+                || *verified
+                || commit.is_some()
+                || blob.is_some())
+            {
+                continue;
+            }
+            let actual = if let Some(revision) = commit.as_deref().or(snapshot) {
+                self.blob_at(revision, path)?
+            } else {
+                self.working_blob(path)?
+            };
+            ensure!(actual.is_some(), "cannot resolve local source {path:?}");
+            ensure!(
+                blob.is_none() || actual == *blob,
+                "content hash does not match local source {path:?}"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn search_dir(&self) -> Result<PathBuf> {
+        Ok(self.local_dir()?.join("search"))
+    }
+
+    fn local_dir(&self) -> Result<PathBuf> {
         let git_dir = git(&self.root, &["rev-parse", "--absolute-git-dir"])?;
-        Ok(PathBuf::from(git_text(&git_dir)?)
-            .join("sci-git")
-            .join("search"))
+        Ok(PathBuf::from(git_text(&git_dir)?).join("sci-git"))
     }
 
     pub(crate) fn search_evidence(
@@ -204,13 +423,24 @@ impl Repository {
         )
         .with_context(|| format!("resolve Git ref {reference:?}"))?;
         let commit = git_text(&revision)?.to_owned();
-        let listing = git(
-            &self.root,
-            &["ls-tree", "-r", "--name-only", "-z", &commit, "--", STORE],
-        )?;
-        let files: Vec<_> = std::str::from_utf8(&listing.stdout)?
-            .split_terminator('\0')
-            .collect();
+        let listing = git(&self.root, &["ls-tree", "-r", "-z", &commit, "--", STORE])?;
+        let mut files = Vec::new();
+        for entry in std::str::from_utf8(&listing.stdout)?.split_terminator('\0') {
+            let (metadata, path) = entry.split_once('\t').context("invalid Git tree listing")?;
+            ensure!(
+                metadata.starts_with("100644 blob ") || metadata.starts_with("100755 blob "),
+                "{commit}:{path}: expected a regular record file"
+            );
+            let relative = path.strip_prefix(".sci-git/").unwrap_or_default();
+            let record = relative.split_once('/').is_some_and(|(dir, file)| {
+                matches!(dir, "nodes" | "links") && valid_record_name(file)
+            });
+            ensure!(
+                relative == FORMAT || record,
+                "{commit}:{path}: unexpected entry"
+            );
+            files.push(path);
+        }
         if files.is_empty() {
             return Ok((commit, Graph::default()));
         }
@@ -261,45 +491,187 @@ impl Repository {
         serde_json::from_slice(&output.stdout).with_context(|| format!("parse {path}"))
     }
 
-    pub fn review(&self, graph: &Graph, commit: Option<&str>) -> Vec<ReviewNote> {
+    pub fn verify_approval(&self, commit: &str, allowed_signers: &Path) -> Result<()> {
+        use crate::model::validate_commit_id;
+        validate_commit_id(commit)?;
+        let signers = allowed_signers
+            .canonicalize()
+            .context("open independent SSH allowed signers file")?;
+        ensure!(
+            signers.is_file() && !signers.starts_with(&self.root),
+            "allowed signers file must be outside the candidate working tree"
+        );
+        let object = git(&self.root, &["cat-file", "commit", commit])?;
+        let ssh = String::from_utf8_lossy(&object.stdout)
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .any(|line| {
+                matches!(
+                    line,
+                    "gpgsig -----BEGIN SSH SIGNATURE-----"
+                        | "gpgsig-sha256 -----BEGIN SSH SIGNATURE-----"
+                )
+            });
+        ensure!(ssh, "candidate {commit} has no SSH approval signature");
+        let signers = signers
+            .to_str()
+            .context("allowed signers path must be UTF-8")?;
+        let signers = signers.strip_prefix(r"\\?\").unwrap_or(signers);
+        let ssh_keygen = if cfg!(windows) {
+            std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .map(|path| path.join("System32/OpenSSH/ssh-keygen.exe"))
+                .filter(|path| path.is_file())
+        } else {
+            None
+        };
+        let program = ssh_keygen
+            .as_deref()
+            .and_then(Path::to_str)
+            .unwrap_or("ssh-keygen");
+        git(
+            &self.root,
+            &[
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                &format!("gpg.ssh.program={program}"),
+                "-c",
+                "gpg.minTrustLevel=fully",
+                "-c",
+                &format!("gpg.ssh.allowedSignersFile={signers}"),
+                "verify-commit",
+                commit,
+            ],
+        )
+        .context("verify candidate against the independent approval keys")?;
+        Ok(())
+    }
+
+    pub fn review_changes(
+        &self,
+        base: &Graph,
+        head: &Graph,
+        approved: bool,
+        notes: &mut Vec<ReviewNote>,
+    ) {
+        for change in base.diff(head, "base", "candidate").nodes {
+            if let Err(error) = admission::transition(change.before, change.after, approved) {
+                notes.push(ReviewNote {
+                    record: change.id.into(),
+                    source: None,
+                    message: format!("{error:#}"),
+                    blocking: true,
+                });
+            }
+        }
+        for node in head
+            .nodes()
+            .filter(|node| node.kind == crate::NodeKind::Claim)
+        {
+            let Some(previous) = base.node(&node.id) else {
+                continue;
+            };
+            if previous.statement != node.statement
+                || previous.scope != node.scope
+                || previous.status != node.status
+                || previous.origin != node.origin
+                || previous
+                    .sources
+                    .iter()
+                    .any(|source| !node.sources.contains(source))
+            {
+                continue;
+            }
+            if !base.relations(&node.id).eq(head.relations(&node.id))
+                || !related_judgments(base, &node.id).eq(related_judgments(head, &node.id))
+                || !base
+                    .dispositions_for(&node.id)
+                    .eq(head.dispositions_for(&node.id))
+            {
+                continue;
+            }
+            let added = node
+                .sources
+                .iter()
+                .filter(|source| {
+                    !previous.sources.contains(source)
+                        && previous
+                            .sources
+                            .iter()
+                            .any(|old| old.location() == source.location())
+                })
+                .count();
+            if added > 0 {
+                notes.push(ReviewNote { record: node.id.clone(), source: None, message: format!("{added} new reference(s) to the same source location(s); statement, scope and related judgments are unchanged. Review what expected and contrary results could change."), blocking: false });
+            }
+        }
+    }
+
+    pub fn review(&self, graph: &Graph, commit: Option<&str>, approved: bool) -> Vec<ReviewNote> {
         let mut notes = Vec::new();
         for node in graph.nodes() {
-            if node.status != Status::Proposed
-                && node
-                    .decision_reason
-                    .as_deref()
-                    .is_none_or(|reason| reason.trim().is_empty())
-            {
+            if let Err(error) = self.admit_node(node, graph, commit) {
                 notes.push(ReviewNote {
                     record: node.id.clone(),
                     source: None,
-                    message: format!("{} node has no recorded decision reason", node.status),
+                    message: format!("{STORE}/nodes/{}.json: {error:#}", node.id),
+                    blocking: true,
+                });
+            }
+            if node.binding()
+                && !approved
+                && !(commit.is_none() && self.confirmed_locally(node).unwrap_or(false))
+            {
+                // The caller supplies approval separately; the on-disk author is informational.
+                notes.push(ReviewNote {
+                    record: node.id.clone(),
+                    source: None,
+                    message: if commit.is_none() {
+                        "binding constraint requires confirmation in the TUI"
+                    } else {
+                        "binding constraint requires independent approval before use"
+                    }
+                    .into(),
+                    blocking: true,
                 });
             }
             if node.status == Status::Accepted
                 && node.sources.is_empty()
+                && node.disposition.is_none()
                 && !graph.links().any(|link| {
-                    link.to == node.id
-                        && matches!(
-                            link.kind,
-                            crate::LinkKind::Supports | crate::LinkKind::Informs
-                        )
+                    (link.from == node.id && link.kind == crate::LinkKind::DependsOn)
+                        || (link.to == node.id
+                            && matches!(
+                                link.kind,
+                                crate::LinkKind::Supports | crate::LinkKind::Informs
+                            ))
                 })
             {
                 notes.push(ReviewNote {
                     record: node.id.clone(),
                     source: None,
                     message: "accepted node has no cited source or supporting relation".into(),
+                    blocking: false,
                 });
             }
             self.review_sources(&node.id, &node.sources, commit, &mut notes);
         }
         for link in graph.links() {
+            if let Err(error) = self.admit_link(link, commit) {
+                notes.push(ReviewNote {
+                    record: link.id.clone(),
+                    source: None,
+                    message: format!("{STORE}/links/{}.json: {error:#}", link.id),
+                    blocking: true,
+                });
+            }
             if link.kind == crate::LinkKind::Challenges {
                 notes.push(ReviewNote {
                     record: link.id.clone(),
                     source: None,
                     message: format!("{} challenges {}: {}", link.from, link.to, link.reason),
+                    blocking: false,
                 });
             }
             self.review_sources(&link.id, &link.sources, commit, &mut notes);
@@ -320,6 +692,7 @@ impl Repository {
                     record: id.to_owned(),
                     source: Some(source.to_string()),
                     message,
+                    blocking: false,
                 })
             };
             if !source.verified() {
@@ -417,7 +790,7 @@ fn require_reason(reason: Option<&str>) -> Result<()> {
 
 fn validate_format(format: Format) -> Result<()> {
     ensure!(
-        format.version == VERSION,
+        matches!(format.version, 1 | VERSION),
         "unsupported .sci-git format version {} (expected {VERSION})",
         format.version
     );
@@ -469,21 +842,28 @@ fn load_directory<T: DeserializeOwned>(path: &Path, id: impl Fn(&T) -> &str) -> 
     let mut records = Vec::new();
     for entry in fs::read_dir(path)? {
         let path = entry?.path();
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "json")
-        {
-            let record: T = read_json(&path)?;
-            ensure!(
-                path.file_stem().is_some_and(|name| name == id(&record)),
-                "{}: filename does not match record ID {:?}",
-                path.display(),
-                id(&record)
-            );
-            records.push(record);
-        }
+        ensure!(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(valid_record_name),
+            "{}: unexpected entry",
+            path.display()
+        );
+        let record: T = read_json(&path)?;
+        ensure!(
+            path.file_stem().is_some_and(|name| name == id(&record)),
+            "{}: filename does not match record ID {:?}",
+            path.display(),
+            id(&record)
+        );
+        records.push(record);
     }
     Ok(records)
+}
+
+fn valid_record_name(file: &str) -> bool {
+    file.strip_suffix(".json")
+        .is_some_and(|id| crate::model::validate_id(id).is_ok())
 }
 
 pub(crate) fn write_json(path: &Path, value: &impl Serialize, replace: bool) -> Result<()> {
@@ -507,6 +887,7 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize, replace: bool) -> 
 fn git(root: &Path, arguments: &[&str]) -> Result<Output> {
     let output = Command::new("git")
         .current_dir(root)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .args(arguments)
         .output()
         .context("run git")?;
@@ -521,4 +902,21 @@ fn git(root: &Path, arguments: &[&str]) -> Result<Output> {
 
 fn git_text(output: &Output) -> Result<&str> {
     Ok(std::str::from_utf8(&output.stdout)?.trim_end_matches(['\r', '\n']))
+}
+
+fn related_judgments<'a>(
+    graph: &'a Graph,
+    id: &'a str,
+) -> impl Iterator<Item = (&'a Link, &'a Node)> {
+    graph.relations(id).filter_map(move |link| {
+        let other = if link.from == id {
+            &link.to
+        } else {
+            &link.from
+        };
+        let judgment = graph
+            .node(other)
+            .filter(|node| node.kind == crate::NodeKind::Judgment)?;
+        Some((link, judgment))
+    })
 }
