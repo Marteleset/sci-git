@@ -4,6 +4,53 @@
 
 Git preserves the evolution of files. sci-git preserves the evolution of scientific understanding and judgment.
 
+## 快速试用
+
+从本仓库运行 `cargo install --path . --locked`，然后在任意已有 Git 工作区执行以下命令。示例中的模型预测和波形现象仅用于演示记录方式。
+
+```powershell
+sci-git init
+sci-git add claim model-decay '线性化模型预测振荡衰减'
+sci-git add claim waveform-growth 'PSCAD 波形中振荡幅值增长'
+sci-git add judgment pll-lead '值得先扫查锁相环带宽'
+sci-git link growth-vs-decay waveform-growth challenges model-decay --reason '核对限幅动作及扰动幅值'
+sci-git trace model-decay
+sci-git context model-decay --explore --json
+sci-git edit model-decay --scope '限幅未动作的小扰动工况' --reason '补记线性化条件'
+sci-git check
+sci-git tui
+```
+
+- `add` 由研究者指定稳定 ID，默认状态为 `proposed`。变更状态或修订硬约束时，用 `--reason` 留下理由。
+- 用 `--source` 添加待核验的仓库相对路径或外部 URI。已有精确定位时，用 `--source-json` 提交 `repository` 引用的 `path` 和可选 `commit`、`blob`、`locator`，或 `external` 引用的 `uri` 和可选 `locator`。`verified` 由记录者填写，`commit` 和 `blob` 使用完整 Git 对象 ID。
+- 用平时的 Git 命令提交 `.sci-git/`。`sci-git show model-decay --at <ref>` 读取历史记录，`sci-git diff <ref-a> <ref-b>` 比较研究状态。
+- `note '振荡可能与锁相环带宽有关'` 随手记录待检验论点，加 `--judgment` 记录暂定判断。`challenge <质疑方> <被质疑方> --reason '核对限流动作'` 记录矛盾。`cite <论点ID> results/grid.out --loc '0.5–1 s'` 挂上待核验依据。三条命令默认打印 ID，使用 `--json` 可得到完整记录。
+- TUI 按 `n` 写一条待检验论点，`Enter` 保存，`Esc` 取消。按 `l` 查看关系，`Enter` 跳到对端，`Backspace` 返回，`?` 查看全部快键。
+
+## 本地文献检索
+
+RSworks 的 OpenAlex 和 CNKI 适配器现在由 `sci-git search` 直接调用。先从源码仓库给本机 Python 3.11+ 安装适配器。
+
+```powershell
+cargo install --path . --locked
+python -m pip install ./search
+```
+
+随后在 Git 研究工作区用 `sci-git init` 初始化。OpenAlex 从调用进程读取 `OPENALEX_API_KEY`。CNKI 在本机打开 Edge，遇到验证时在浏览器内完成。`--runtime-config` 可读取已有的本机 RSworks 运行配置 YAML，`SCI_GIT_PYTHON` 可指定装有适配器的虚拟环境解释器。
+
+```powershell
+sci-git search run --source openalex --query 'grid-following inverter current limiting oscillation' --limit 10 --json
+sci-git search run --source cnki --query "SU='并网变流器' AND SU='限流'" --limit 10 --abstracts 3
+sci-git search import 'D:/Works/RSworks/literature-agent/runs/<任务ID>/<运行目录>'
+sci-git search show <运行ID> --json
+sci-git cite <论点ID> --run <运行ID> --record <论文ID> --loc 'Fig. 4'
+sci-git trace <论点ID>
+```
+
+`run` 和 `import` 都可用 `--node` 标记发起检索所关联的论点或判断。运行记录保存在 `git rev-parse --absolute-git-dir` 对应目录下的 `sci-git/search/`，包括查询、来源、状态和论文记录。部分完成会保留已取得的结果，全部失败也会保存运行记录并返回非零状态。历史导入读取旧运行的 `manifest.json` 和 `records.jsonl`。
+
+`cite` 只将选中的元数据和检索出处写入 `evidence/search/`，并用带内容哈希的 `SourceRef` 挂到指定论点或判断上，状态为待核验。用普通 Git 命令提交所选证据和 `.sci-git/` 记录。凭据、浏览器配置和未经选用的检索结果留在本机。
+
 ## 1. 为什么做
 
 Agent 的执行能力正在快速提升，已经可以使用 PSCAD、MATLAB、Visio 等专业工具。真正的瓶颈是科研认识无法持续积累，工程判断与研究品味不稳定：
@@ -113,7 +160,7 @@ context 支持两种检索意图：Focused 优先恢复当前任务的依据、�
 1. **Core**：Node、Link、SourceRef、存储、基本校验；测试往返序列化、稳定 ID、坏引用、非法路径、重复 ID、保留历史判断；无依据且孤立的 proposed 节点、冲突与不完整论证必须能够保存并读回。
 2. **Reasoning**：查询、trace、有限 context；测试反例、约束、被拒绝方案、关系环、截断及确定性输出；分别验证聚焦与探索检索，保留未决与搁置认识并标记状态，不把旧否定方案当成当前结论。
 3. **Git semantics**：历史读取、语义 diff、证据变化与依赖影响提示；测试分支切换、历史快照、修改证据、未提交文件与普通 Git merge 后的校验。
-4. **Dogfood**：用真实工科任务跨会话验证。让没有历史聊天的第二个 Agent 仅通过 sci-git 和外部依据恢复结论、理由、未决问题、否定方案与工程约束，并继续工作。与普通 Git + Markdown 对照，观察重复仿真、无效复杂化、文献理解准确性、决策一致性和人工评价的 idea 质量。同时验证创造性是否受损：允许无预设实验计划的观察、第一性原理追问与先有猜想后有证据的发现路径；比较人工评价的 idea 质量、机制洞察与研究路径多样性，检查 Agent 是否为了满足记录规范而只选择易验证、渐进式的方案。未做实验前不宣称已改善这些指标。
+4. **实际试用**：用真实工科任务跨会话交接，让没有历史聊天的接手者通过 sci-git 和原始依据恢复结论、理由、未决问题、否定方案与工程约束，并继续工作。留意哪些内容在交接后仍需口头解释，以及观察、第一性原理追问和先有猜想后补依据的研究路径是否都能自然记录。
 
 优先完成最短的工程闭环：记录 → 查询 → 恢复 → 修订 → Git 提交。这是软件验收路径，不是科研发现必须遵循的流程。使用 cargo test 验证每一步，保持错误透明，保留少量真实示例。先正确、精悍、可用，再扩展。
 
