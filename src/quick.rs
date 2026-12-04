@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow};
-use sci_git::{Node, NodeKind, Repository, Status};
+use sci_git::{Node, NodeKind, Origin, Repository, Status};
 
 pub fn new_id(prefix: &str) -> Result<String> {
     let mut bytes = [0; 8];
@@ -14,6 +14,8 @@ pub fn note(repo: &Repository, kind: NodeKind, statement: String) -> Result<Node
         statement,
         scope: None,
         status: Status::Proposed,
+        origin: (kind == NodeKind::Claim).then_some(Origin::Conjecture),
+        disposition: None,
         judgment_class: None,
         author: None,
         decision_reason: None,

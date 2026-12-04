@@ -201,7 +201,7 @@ impl Run {
         record: &str,
         locator: Option<String>,
     ) -> Result<Node> {
-        ensure!(repo.load()?.node(node).is_some(), "unknown node {node:?}");
+        repo.check_citation_target(node, locator.as_deref())?;
         let mut matches = self
             .results
             .records

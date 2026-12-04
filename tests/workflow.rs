@@ -245,6 +245,15 @@ fn preserves_conflicts_and_intuitions_in_a_bounded_handoff() {
         &["edit", "linear-model", "--status", "accepted"],
         "record a reason",
     );
+    repo.run(&[
+        "link",
+        "basis",
+        "linear-model",
+        "depends_on",
+        "waveform",
+        "--reason",
+        "由基准工况的波形推断",
+    ]);
     let revised = repo.json(&[
         "edit",
         "linear-model",
@@ -252,6 +261,8 @@ fn preserves_conflicts_and_intuitions_in_a_bounded_handoff() {
         "限幅未动作",
         "--status",
         "accepted",
+        "--origin",
+        "inference",
         "--reason",
         "与小扰动工况的波形一致",
     ]);
@@ -259,8 +270,459 @@ fn preserves_conflicts_and_intuitions_in_a_bounded_handoff() {
     assert_eq!(revised["scope"], "限幅未动作");
     assert_eq!(revised["decision_reason"], "与小扰动工况的波形一致");
     assert!(
-        repo.run(&["check"])
+        !repo
+            .run(&["check"])
             .contains("no cited source or supporting relation")
+    );
+}
+
+#[test]
+fn admission_bounds_prose_and_requires_real_sources_or_premises() {
+    let repo = Worktree::new();
+    repo.run(&["init"]);
+    let report = (0..50)
+        .map(|index| format!("{index} 经仿真校验的电流峰值"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    repo.fails(&["note", &report], "statement exceeds 256");
+    repo.fails(&["note", "| 工况 | 峰值 |"], "must be prose");
+    repo.fails(
+        &["add", "claim", "r", "简述", "--scope", &report],
+        "scope exceeds 256",
+    );
+    repo.fails(
+        &["add", "claim", "r", "简述", "--author", "记录人\n第二段"],
+        "author must be one line",
+    );
+    let too_long = "峰".repeat(257);
+    repo.fails(
+        &["note", &too_long],
+        "statement exceeds 256 Unicode characters",
+    );
+    assert_eq!(repo.json(&["find"]), serde_json::json!([]));
+    repo.run(&[
+        "add",
+        "claim",
+        "lead",
+        "限流动作改变振荡幅值",
+        "--scope",
+        "小信号 工况",
+    ]);
+    repo.fails(
+        &[
+            "add",
+            "claim",
+            "duplicate",
+            " 限流动作改变振荡幅值  ",
+            "--scope",
+            "小信号  工况",
+        ],
+        "duplicate node lead",
+    );
+    repo.fails(
+        &["edit", "lead", "--origin", "observation"],
+        "source with a locator",
+    );
+    repo.run(&["cite", "lead", "waveform.out", "--loc", "0.5–1 s"]);
+    repo.fails(
+        &["edit", "lead", "--origin", "observation"],
+        "cannot resolve local source",
+    );
+    fs::write(repo.root().join("waveform.out"), "time,current\n0.5,0.7\n").unwrap();
+    repo.run(&["edit", "lead", "--origin", "observation"]);
+    let forged = serde_json::json!({"kind":"repository","path":"waveform.out","blob":"a".repeat(40),"locator":"0.5 s","verified":true}).to_string();
+    repo.fails(
+        &["edit", "lead", "--source-json", &forged],
+        "content hash does not match",
+    );
+    let external = r#"{"kind":"external","uri":"https://example.invalid/paper","locator":"Fig. 3","verified":true}"#;
+    repo.fails(
+        &["edit", "lead", "--source-json", external],
+        "external sources must remain pending",
+    );
+    repo.run(&["add", "claim", "model", "限流时小信号模型适用范围收窄"]);
+    repo.fails(
+        &["edit", "model", "--origin", "inference"],
+        "requires a directed depends_on relation",
+    );
+    repo.fails(
+        &["challenge", "model", "lead", "--reason", &report],
+        "relation reason exceeds 256",
+    );
+    repo.run(&[
+        "link",
+        "premise",
+        "model",
+        "depends_on",
+        "lead",
+        "--reason",
+        "实测响应与线性预测分离",
+    ]);
+    repo.run(&["edit", "model", "--origin", "inference"]);
+    assert_eq!(repo.json(&["show", "model"])["origin"], "inference");
+}
+
+#[test]
+fn migration_preserves_legacy_records_and_diagnoses_both_namespaces() {
+    let repo = Worktree::new();
+    repo.run(&["init"]);
+    fs::write(repo.root().join(".sci-git/format.json"), r#"{"version":1}"#).unwrap();
+    let original = serde_json::json!({"id":"old","kind":"claim","statement":"现象\n第二段","status":"accepted","decision_reason":"已记录"}).to_string();
+    let path = repo.root().join(".sci-git/nodes/old.json");
+    fs::write(&path, &original).unwrap();
+    assert_eq!(repo.json(&["show", "old"])["statement"], "现象\n第二段");
+    repo.fails(&["note", "新猜想"], "run sci-git migrate");
+    assert_eq!(repo.json(&["migrate"])["format"], 2);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let diagnostic = repo.cli(&["check", "--json"]);
+    assert!(!diagnostic.status.success());
+    let notes: Value = serde_json::from_slice(&diagnostic.stdout).unwrap();
+    assert!(
+        notes
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note["record"] == "old" && note["blocking"] == true)
+    );
+    repo.run(&[
+        "edit",
+        "old",
+        "--statement",
+        "现象发生于限流投入后",
+        "--status",
+        "proposed",
+        "--reason",
+        "等待定位波形",
+    ]);
+    fs::write(repo.root().join(".sci-git/nodes/notes.md"), "unrecognized").unwrap();
+    repo.fails(&["check"], "unexpected entry");
+    repo.git(&["add", ".sci-git"]);
+    repo.git(&["commit", "-qm", "malformed layout"]);
+    repo.fails(&["check", "--at", "HEAD"], "unexpected entry");
+}
+
+#[test]
+fn constraint_approval_checks_a_signed_candidate_and_ignores_self_reported_authority() {
+    let repo = Worktree::new();
+    repo.run(&["init"]);
+    repo.run(&[
+        "add",
+        "judgment",
+        "period",
+        "控制周期为 50 μs",
+        "--class",
+        "constraint",
+        "--author",
+        "human",
+    ]);
+    repo.fails(
+        &[
+            "edit",
+            "period",
+            "--status",
+            "accepted",
+            "--reason",
+            "Agent 自拟周期",
+        ],
+        "independent approval",
+    );
+    repo.git(&["add", ".sci-git"]);
+    repo.git(&["commit", "-qm", "proposal"]);
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    let path = repo.root().join(".sci-git/nodes/period.json");
+    let mut candidate = repo.json(&["show", "period"]);
+    candidate["status"] = "accepted".into();
+    candidate["decision_reason"] = "采样周期经工程审查".into();
+    candidate["authority"] = "trusted".into();
+    fs::write(&path, candidate.to_string()).unwrap();
+    repo.fails(&["check"], "unknown field `authority`");
+    candidate.as_object_mut().unwrap().remove("authority");
+    fs::write(&path, candidate.to_string()).unwrap();
+    assert_eq!(repo.json(&["show", "period"])["status"], "proposed");
+    repo.git(&["commit", "-qam", "unapproved candidate"]);
+    let review = repo.cli(&["check", "--base", &base, "--at", "HEAD", "--json"]);
+    assert!(!review.status.success());
+    assert!(String::from_utf8_lossy(&review.stdout).contains("independent approval"));
+
+    let approver = tempfile::tempdir().unwrap();
+    let key = approver.path().join("signing-key");
+    stdout(
+        Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .output()
+            .unwrap(),
+    );
+    let signers = approver.path().join("allowed_signers");
+    let public = fs::read_to_string(key.with_extension("pub")).unwrap();
+    fs::write(&signers, format!("reviewer {}\n", public.trim())).unwrap();
+    let signers = signers.to_str().unwrap();
+    repo.fails(
+        &[
+            "check",
+            "--base",
+            &base,
+            "--at",
+            "HEAD",
+            "--allowed-signers",
+            signers,
+        ],
+        "no SSH approval signature",
+    );
+    let native_keygen = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .map(|path| path.join("System32/OpenSSH/ssh-keygen.exe"))
+        .filter(|path| path.is_file());
+    let program = native_keygen
+        .as_deref()
+        .and_then(Path::to_str)
+        .unwrap_or("ssh-keygen");
+    repo.git(&[
+        "-c",
+        "gpg.format=ssh",
+        "-c",
+        &format!("gpg.ssh.program={program}"),
+        "-c",
+        &format!("user.signingkey={}", key.display()),
+        "commit",
+        "-S",
+        "--allow-empty",
+        "-qm",
+        "approve candidate tree",
+    ]);
+    repo.run(&[
+        "check",
+        "--base",
+        &base,
+        "--at",
+        "HEAD",
+        "--allowed-signers",
+        signers,
+    ]);
+    assert_eq!(
+        repo.json(&[
+            "show",
+            "period",
+            "--at",
+            "HEAD",
+            "--allowed-signers",
+            signers
+        ])["status"],
+        "accepted"
+    );
+    fs::write(signers, "").unwrap();
+    repo.fails(
+        &[
+            "check",
+            "--base",
+            &base,
+            "--at",
+            "HEAD",
+            "--allowed-signers",
+            signers,
+        ],
+        "verify candidate against the independent approval keys",
+    );
+}
+
+#[test]
+fn local_confirmation_is_visible_in_later_sessions_and_bound_to_the_constraint() {
+    let repo = Worktree::new();
+    repo.run(&["init"]);
+    repo.run(&[
+        "add",
+        "judgment",
+        "period",
+        "控制周期为 50 μs",
+        "--class",
+        "constraint",
+        "--scope",
+        "投运控制器",
+    ]);
+    let repository = sci_git::Repository::discover(repo.root()).unwrap();
+    let reading = repository.load().unwrap();
+    repository
+        .confirm_local_constraint(reading.node("period").unwrap(), "周期经台架确认".to_owned())
+        .unwrap();
+    repo.run(&["check"]);
+    assert_eq!(repo.json(&["show", "period"])["status"], "accepted");
+    assert_eq!(
+        repo.json(&["find", "period", "--status", "accepted"])[0]["id"],
+        "period"
+    );
+    assert_eq!(
+        repo.json(&["trace", "period"])["nodes"][0]["node"]["status"],
+        "accepted"
+    );
+    assert_eq!(
+        repo.json(&["context", "period"])["nodes"][0]["node"]["status"],
+        "accepted"
+    );
+    repo.run(&["note", "弱电网工况下可能出现低频振荡"]);
+    repo.git(&["add", ".sci-git"]);
+    repo.git(&["commit", "-qm", "record local constraints"]);
+    assert_eq!(repo.json(&["show", "period"])["status"], "accepted");
+    assert_eq!(
+        repo.json(&["show", "period", "--at", "HEAD"])["status"],
+        "proposed"
+    );
+    let check = repo.cli(&["check", "--at", "HEAD"]);
+    assert!(!check.status.success());
+    assert!(String::from_utf8_lossy(&check.stdout).contains("independent approval"));
+
+    let path = repo.root().join(".sci-git/nodes/period.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    raw["scope"] = "所有工况".into();
+    fs::write(&path, raw.to_string()).unwrap();
+    assert_eq!(repo.json(&["show", "period"])["status"], "proposed");
+    let check = repo.cli(&["check"]);
+    assert!(!check.status.success());
+    assert!(String::from_utf8_lossy(&check.stdout).contains("confirmation in the TUI"));
+}
+
+#[test]
+fn scopes_closure_retains_deferred_guesses_and_requires_a_reopening_trigger() {
+    let repo = Worktree::new();
+    repo.run(&["init"]);
+    repo.run(&["add", "claim", "limit", "限流投入后振荡幅值增长"]);
+    repo.run(&["add", "claim", "guess", "换流器之间可能存在耦合"]);
+    fs::write(repo.root().join("waveform.out"), "time,current\n0.5,0.7\n").unwrap();
+    repo.run(&["cite", "limit", "waveform.out", "--loc", "0.5–1 s"]);
+    repo.run(&[
+        "disposition",
+        "closed",
+        "limit",
+        "closed-limit",
+        "本工况已有充分依据",
+        "--scope",
+        "跌落 20%",
+        "--reason",
+        "电流波形呈振幅增长",
+        "--residual",
+        "跌落 40% 待查",
+        "--reopen-when",
+        "同工况出现衰减波形",
+        "--source",
+        "waveform.out",
+        "--loc",
+        "0.5–1 s",
+    ]);
+    repo.run(&[
+        "disposition",
+        "deferred",
+        "guess",
+        "defer-guess",
+        "本阶段暂缓追查耦合",
+        "--reason",
+        "本轮整定不取决于该机理",
+    ]);
+    assert_eq!(repo.json(&["show", "guess"])["status"], "proposed");
+    repo.git(&["add", ".sci-git", "waveform.out"]);
+    repo.git(&["commit", "-qm", "record scoped decisions"]);
+    let baseline = repo.git(&["rev-parse", "HEAD"]);
+    let initial = repo.json(&["context", "limit", "--limit", "1", "--at", &baseline]);
+    assert!(
+        repo.git(&["status", "--porcelain", "--untracked-files=all"])
+            .is_empty()
+    );
+    assert_eq!(initial["dispositions"][0]["scope"], "跌落 20%");
+    assert_eq!(
+        initial["dispositions"][0]["disposition"]["residual"],
+        "跌落 40% 待查"
+    );
+    repo.fails(
+        &[
+            "edit",
+            "closed-limit",
+            "--status",
+            "proposed",
+            "--reason",
+            "还需要更严谨",
+        ],
+        "record a new judgment",
+    );
+    repo.fails(
+        &[
+            "disposition",
+            "reopened",
+            "limit",
+            "again",
+            "重新检查",
+            "--previous",
+            "closed-limit",
+            "--reason",
+            "还需要更严谨",
+        ],
+        "cited source or trigger node",
+    );
+    let forged = repo.root().join(".sci-git/nodes/forged-open.json");
+    fs::write(
+        &forged,
+        serde_json::json!({
+            "id":"forged-open", "kind":"judgment", "statement":"还需要更严谨", "status":"accepted",
+            "decision_reason":"继续扫描", "scope":"跌落 20%",
+            "disposition":{"kind":"reopened", "target":"limit", "previous":"closed-limit"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(!repo.cli(&["check"]).status.success());
+    assert_eq!(
+        repo.json(&["trace", "limit"])["dispositions"][0]["id"],
+        "closed-limit"
+    );
+    fs::remove_file(forged).unwrap();
+    repo.run(&["cite", "limit", "waveform.out", "--loc", "1–2 s"]);
+    assert!(
+        repo.run(&["check", "--base", &baseline])
+            .contains("Review what expected and contrary results could change")
+    );
+    repo.run(&["add", "claim", "unlocated", "复测工况待核对"]);
+    repo.run(&["cite", "unlocated", "missing.out", "--loc", "0.5 s"]);
+    repo.fails(
+        &[
+            "disposition",
+            "reopened",
+            "limit",
+            "invalid",
+            "拟复核振荡",
+            "--previous",
+            "closed-limit",
+            "--reason",
+            "疑似出现反例",
+            "--trigger",
+            "unlocated",
+        ],
+        "cannot resolve local source",
+    );
+    repo.run(&["add", "claim", "counter", "复测发现同工况下振荡衰减"]);
+    repo.run(&["cite", "counter", "waveform.out", "--loc", "1–2 s"]);
+    repo.run(&[
+        "disposition",
+        "reopened",
+        "limit",
+        "reopen-limit",
+        "复核限流后振荡响应",
+        "--previous",
+        "closed-limit",
+        "--reason",
+        "复测出现相反结果",
+        "--trigger",
+        "counter",
+    ]);
+    let reopened = repo.json(&["trace", "limit"]);
+    assert_eq!(reopened["dispositions"][0]["id"], "reopen-limit");
+    assert_eq!(
+        reopened["dispositions"][0]["disposition"]["previous"],
+        "closed-limit"
+    );
+    assert_eq!(
+        repo.json(&["trace", "limit", "--at", &baseline])["dispositions"][0]["id"],
+        "closed-limit"
+    );
+    assert_eq!(
+        repo.json(&["trace", "guess"])["dispositions"][0]["id"],
+        "defer-guess"
     );
 }
 

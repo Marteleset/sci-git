@@ -5,7 +5,8 @@ mod tui;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use sci_git::{
-    ContextMode, JudgmentClass, Link, LinkKind, Node, NodeKind, Repository, SourceRef, Status,
+    ContextMode, Disposition, DispositionKind, JudgmentClass, Link, LinkKind, Node, NodeKind,
+    Origin, Repository, SourceRef, Status,
     search::{self, Run},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -25,6 +26,9 @@ struct App {
     /// Read a Git ref instead of the working tree (read commands only).
     #[arg(long, global = true, value_name = "REF")]
     at: Option<String>,
+    /// Verify the selected commit with an independent SSH allowed signers file.
+    #[arg(long, global = true, requires = "at")]
+    allowed_signers: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
@@ -33,6 +37,8 @@ struct App {
 enum Action {
     /// Initialize sci-git in the current Git worktree.
     Init,
+    /// Upgrade the local format marker; keep existing records for review.
+    Migrate,
     /// Capture a proposed claim or judgment and print its new ID.
     Note {
         statement: String,
@@ -100,6 +106,8 @@ enum Action {
         #[command(flatten)]
         sources: SourceArgs,
     },
+    /// Record a scoped closure, deferral or reopening judgment.
+    Disposition(DispositionArgs),
     /// Show one node by ID.
     Show { id: String },
     /// Search IDs, statements and scopes.
@@ -131,9 +139,38 @@ enum Action {
     /// Compare two committed research snapshots by record ID.
     Diff { from: String, to: String },
     /// Check structure and report scientific items to review.
-    Check,
+    Check {
+        /// Compare transitions against an independently selected baseline.
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+    },
     /// Browse claims, judgments, open questions and challenges in the terminal.
     Tui,
+}
+
+#[derive(Args)]
+struct DispositionArgs {
+    #[arg(value_parser = keyword::<DispositionKind>)]
+    kind: DispositionKind,
+    target: String,
+    id: String,
+    statement: String,
+    #[arg(long)]
+    reason: String,
+    #[arg(long)]
+    scope: Option<String>,
+    #[arg(long)]
+    previous: Option<String>,
+    #[arg(long)]
+    trigger: Option<String>,
+    #[arg(long)]
+    residual: Option<String>,
+    #[arg(long)]
+    reopen_when: Option<String>,
+    #[arg(long)]
+    loc: Option<String>,
+    #[command(flatten)]
+    sources: SourceArgs,
 }
 
 #[derive(Subcommand)]
@@ -191,6 +228,9 @@ struct NodeFields {
     scope: Option<String>,
     #[arg(long, value_parser = keyword::<Status>)]
     status: Option<Status>,
+    /// Claim origin: observation, inference or conjecture.
+    #[arg(long, value_parser = keyword::<Origin>)]
+    origin: Option<Origin>,
     /// Class of judgment: constraint, preference or experience.
     #[arg(long, value_parser = keyword::<JudgmentClass>)]
     class: Option<JudgmentClass>,
@@ -316,8 +356,21 @@ fn run(app: App) -> Result<()> {
         Action::Init => {
             working_tree_only(&app.at)?;
             repository.init()?;
-            output.write(&serde_json::json!({"format": 1}), |out| {
-                writeln!(out, "Initialized .sci-git (format 1)")?;
+            let version = repository.format_version()?;
+            output.write(&serde_json::json!({"format": version}), |out| {
+                writeln!(out, "Initialized .sci-git (format {version})")?;
+                Ok(())
+            })
+        }
+        Action::Migrate => {
+            working_tree_only(&app.at)?;
+            repository.migrate()?;
+            let version = repository.format_version()?;
+            output.write(&serde_json::json!({"format": version}), |out| {
+                writeln!(
+                    out,
+                    ".sci-git format {version}. Run sci-git check to review existing records."
+                )?;
                 Ok(())
             })
         }
@@ -334,6 +387,10 @@ fn run(app: App) -> Result<()> {
                 kind,
                 statement,
                 status,
+                origin: fields
+                    .origin
+                    .or((kind == NodeKind::Claim).then_some(Origin::Conjecture)),
+                disposition: None,
                 scope: fields.scope,
                 judgment_class: fields.class,
                 author: fields.author,
@@ -369,6 +426,9 @@ fn run(app: App) -> Result<()> {
                 }
                 if let Some(status) = fields.status {
                     node.status = status;
+                }
+                if let Some(origin) = fields.origin {
+                    node.origin = Some(origin);
                 }
                 if clear_class {
                     node.judgment_class = None;
@@ -406,6 +466,66 @@ fn run(app: App) -> Result<()> {
             repository.add_link(&link)?;
             output.write(&link, |out| text::relation(out, &link))
         }
+        Action::Disposition(args) => {
+            working_tree_only(&app.at)?;
+            let DispositionArgs {
+                kind,
+                target,
+                id,
+                statement,
+                reason,
+                mut scope,
+                previous,
+                trigger,
+                residual,
+                reopen_when,
+                loc,
+                sources,
+            } = args;
+            if kind == DispositionKind::Reopened
+                && scope.is_none()
+                && let Some(previous) = &previous
+            {
+                scope = repository
+                    .load()?
+                    .node(previous)
+                    .and_then(|node| node.scope.clone());
+            }
+            let mut sources = sources.into_sources();
+            if let Some(loc) = loc {
+                ensure!(
+                    sources.len() == 1,
+                    "--loc requires one source; use --source-json for multiple located sources"
+                );
+                sources = sources
+                    .into_iter()
+                    .map(|source| source.with_locator(Some(loc.clone())))
+                    .collect();
+            }
+            let node = Node {
+                id,
+                kind: NodeKind::Judgment,
+                statement,
+                status: Status::Accepted,
+                origin: None,
+                disposition: Some(Disposition {
+                    kind,
+                    target,
+                    previous,
+                    trigger,
+                    residual,
+                    reopen_when,
+                }),
+                scope,
+                judgment_class: None,
+                author: None,
+                decision_reason: Some(reason),
+                revision_reason: None,
+                sources,
+            };
+            repository.add_node(&node)?;
+            output.id(&node, &node.id)
+        }
         Action::Diff { from, to } => {
             ensure!(app.at.is_none(), "diff takes two refs as arguments");
             let (from, before) = repository.load_at(&from)?;
@@ -418,12 +538,28 @@ fn run(app: App) -> Result<()> {
                 !matches!(&action, Action::Tui) || !app.json,
                 "tui requires an interactive terminal"
             );
-            let (snapshot, graph) = if let Some(reference) = app.at.as_deref() {
+            let (snapshot, mut graph) = if let Some(reference) = app.at.as_deref() {
                 let (commit, graph) = repository.load_at(reference)?;
                 (Some(commit), graph)
             } else {
                 (None, repository.load()?)
             };
+            let approved = if let Some(signers) = app.allowed_signers.as_deref() {
+                repository.verify_approval(
+                    snapshot.as_deref().context("approval requires a Git ref")?,
+                    signers,
+                )?;
+                true
+            } else {
+                false
+            };
+            if !approved && !matches!(action, Action::Check { .. }) {
+                if snapshot.is_none() {
+                    repository.apply_local_confirmations(&mut graph)?;
+                } else {
+                    graph.leave_constraints_proposed();
+                }
+            }
             let name = snapshot.as_deref().unwrap_or("working tree");
             match action {
                 Action::Show { id } => {
@@ -460,8 +596,17 @@ fn run(app: App) -> Result<()> {
                         graph.context(name, &query, status, budget.depth, budget.limit, mode)?;
                     output.write(&trace, |out| text::trace(out, &trace))
                 }
-                Action::Check => {
-                    let notes = repository.review(&graph, snapshot.as_deref());
+                Action::Check { base } => {
+                    let mut notes = repository.review(&graph, snapshot.as_deref(), approved);
+                    if let Some(base) = base {
+                        let (_, prior) = repository.load_at(&base)?;
+                        repository.review_changes(
+                            &prior,
+                            &graph,
+                            approved || snapshot.is_none(),
+                            &mut notes,
+                        );
+                    }
                     output.write(&notes, |out| {
                         writeln!(
                             out,
@@ -470,14 +615,24 @@ fn run(app: App) -> Result<()> {
                             graph.links().count()
                         )?;
                         for note in &notes {
+                            let level = if note.blocking { "error" } else { "review" };
                             if let Some(source) = &note.source {
-                                writeln!(out, "  {} ({source}): {}", note.record, note.message)?;
+                                writeln!(
+                                    out,
+                                    "  {level} {} ({source}): {}",
+                                    note.record, note.message
+                                )?;
                             } else {
-                                writeln!(out, "  {}: {}", note.record, note.message)?;
+                                writeln!(out, "  {level} {}: {}", note.record, note.message)?;
                             }
                         }
                         Ok(())
-                    })
+                    })?;
+                    ensure!(
+                        !notes.iter().any(|note| note.blocking),
+                        "research records failed admission checks"
+                    );
+                    Ok(())
                 }
                 Action::Tui => tui::run(graph, name, snapshot.is_none().then_some(&repository)),
                 _ => unreachable!("writes and diff are handled before loading a snapshot"),

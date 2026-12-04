@@ -23,6 +23,8 @@ pub struct Trace<'a> {
     pub mode: ContextMode,
     pub nodes: Vec<TraceNode<'a>>,
     pub relations: Vec<&'a Link>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dispositions: Vec<&'a Node>,
     pub truncated: bool,
 }
 
@@ -61,6 +63,28 @@ impl Graph {
 
     pub fn links(&self) -> impl Iterator<Item = &Link> {
         self.links.values()
+    }
+
+    pub(crate) fn dispositions_for<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Node> {
+        self.nodes().filter(move |node| {
+            node.status == Status::Accepted
+                && node
+                    .disposition
+                    .as_ref()
+                    .is_some_and(|judgment| judgment.target == id)
+        })
+    }
+
+    pub fn leave_constraints_proposed(&mut self) {
+        self.keep_confirmed_constraints(|_| false);
+    }
+
+    pub(crate) fn keep_confirmed_constraints(&mut self, confirmed: impl Fn(&Node) -> bool) {
+        for node in self.nodes.values_mut().filter(|node| node.binding()) {
+            if !confirmed(node) {
+                node.status = Status::Proposed;
+            }
+        }
     }
 
     pub fn relations<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Link> {
@@ -230,11 +254,39 @@ impl Graph {
             relations.pop();
             truncated = true;
         }
+        let mut dispositions = Vec::new();
+        let valid: Vec<_> = self
+            .nodes()
+            .filter(|node| {
+                node.status == Status::Accepted
+                    && node.disposition.is_some()
+                    && crate::admission::node(node, self).is_ok()
+            })
+            .collect();
+        let replaced: BTreeSet<_> = valid
+            .iter()
+            .filter_map(|node| node.disposition.as_ref()?.previous.as_deref())
+            .collect();
+        for entry in &entries {
+            for &judgment in valid.iter().filter(|node| {
+                node.disposition
+                    .as_ref()
+                    .is_some_and(|d| d.target == entry.node.id)
+                    && !replaced.contains(node.id.as_str())
+            }) {
+                if dispositions.len() == limit {
+                    truncated = true;
+                    break;
+                }
+                dispositions.push(judgment);
+            }
+        }
         Ok(Trace {
             snapshot,
             mode,
             nodes: entries,
             relations,
+            dispositions,
             truncated,
         })
     }
